@@ -9,8 +9,8 @@ CHAR_SPACING = 1
 TEXT_START_Y = 3
 
 # Timing / Speed configuration
-TEXT_PLAYER_SPEED = 0.15  # Seconds per tick
-TEXT_AGENT_SPEED = 0.15  # Seconds per tick
+TEXT_PLAYER_SPEED = 0.3  # Seconds per tick
+TEXT_AGENT_SPEED = TEXT_PLAYER_SPEED  # Seconds per tick
 
 # Default text and color (GRB ordering)
 DEFAULT_TEXT = "SNAKE"
