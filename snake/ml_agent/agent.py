@@ -1,134 +1,175 @@
+from __future__ import annotations
+
 import pathlib
-from typing import Optional
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 from snake.const import DIRECTIONS, HEIGHT, WIDTH
 from snake.games.snake import snake_game
+from snake.ml_agent.env import build_observation, get_action_mask
 from snake.types import Direction
 
-
-def get_state(game: snake_game.SnakeGame):
-    state = np.zeros((WIDTH, HEIGHT, 2))
-    snake_len = len(game.snake)
-    for i, snake_part in enumerate(game.snake):
-        state[snake_part.x, snake_part.y, 0] = ((snake_len - i) / snake_len / 2) + 0.5
-    state[game.food.x, game.food.y, 1] = 1
-    return state.flatten()
+_WEIGHTS_FILENAME = "policy_weights.npz"
+_LAYER_NORM_EPS = 1e-5
 
 
-class DQN(nn.Module):
-
-    def __init__(self, n_observations, n_actions):
-        super(DQN, self).__init__()
-        self.layer1 = nn.Linear(n_observations, n_observations * 2)
-        self.layer2 = nn.Linear(n_observations * 2, n_observations)
-        self.layer3 = nn.Linear(n_observations, n_actions * 2)
-        self.layer4 = nn.Linear(n_actions * 2, n_actions)
-
-    # Called with either one element to determine next action, or a batch
-    # during optimization. Returns tensor([[left0exp,right0exp]...]).
-    def forward(self, x):
-        x = F.leaky_relu(self.layer1(x))
-        x = F.leaky_relu(self.layer2(x))
-        x = F.leaky_relu(self.layer3(x))
-        return self.layer4(x)
+def _layer_norm(x: np.ndarray, weight: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    mean = x.mean(axis=-1, keepdims=True)
+    var = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
+    out: np.ndarray = ((x - mean) / np.sqrt(var + _LAYER_NORM_EPS)) * weight + bias
+    return out
 
 
-# Global model instance
-_model: Optional[DQN] = None
-_device = torch.device(
-    "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-)
+def _conv3x3_circular_h(x: np.ndarray, weight_mat: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    """3x3 Conv2d with circular horizontal wrap and zero vertical padding (single sample)."""
+    c_in, h, w = x.shape
+    padded = np.zeros((c_in, h + 2, w + 2), dtype=np.float32)
+    padded[:, 1:-1, 1:-1] = x
+    padded[:, 1:-1, 0] = x[:, :, -1]
+    padded[:, 1:-1, -1] = x[:, :, 0]
+
+    # Build (c_in * 9, h * w) im2col matrix via 9 contiguous slices
+    cols = np.empty((c_in, 9, h, w), dtype=np.float32)
+    k = 0
+    for dy in range(3):
+        y_end = dy + h
+        for dx in range(3):
+            x_end = dx + w
+            cols[:, k, :, :] = padded[:, dy:y_end, dx:x_end]
+            k += 1
+    col_mat = cols.reshape(c_in * 9, h * w)
+    out: np.ndarray = (weight_mat @ col_mat + bias[:, None]).reshape(weight_mat.shape[0], h, w)
+    return out
 
 
-def _load_model() -> DQN:
-    """Load the trained model from checkpoint file."""
-    global _model
+class NumpyPolicy:
+    """Pure-NumPy inference engine for SnakeActorCritic (zero PyTorch runtime dependency)."""
 
-    if _model is not None:
-        return _model
+    def __init__(self, weights: dict[str, np.ndarray]) -> None:
+        self.conv1_w = (
+            weights["conv1.weight"].astype(np.float32).reshape(weights["conv1.weight"].shape[0], -1)
+        )
+        self.conv1_b = weights["conv1.bias"].astype(np.float32)
+        self.conv2_w = (
+            weights["conv2.weight"].astype(np.float32).reshape(weights["conv2.weight"].shape[0], -1)
+        )
+        self.conv2_b = weights["conv2.bias"].astype(np.float32)
+        self.conv3_w = (
+            weights["conv3.weight"].astype(np.float32).reshape(weights["conv3.weight"].shape[0], -1)
+        )
+        self.conv3_b = weights["conv3.bias"].astype(np.float32)
+        self.proj_w = (
+            weights["proj.weight"].astype(np.float32).reshape(weights["proj.weight"].shape[0], -1)
+        )
+        self.proj_b = weights["proj.bias"].astype(np.float32)
 
-    # Calculate model dimensions
-    n_actions = 4  # UP, DOWN, LEFT, RIGHT
-    n_observations = WIDTH * HEIGHT * 2  # 14 * 8 * 2 = 224
+        self.gfc_w_t = np.ascontiguousarray(weights["global_fc.0.weight"].astype(np.float32).T)
+        self.gfc_b = weights["global_fc.0.bias"].astype(np.float32)
+        self.gfc_ln_w = weights["global_fc.1.weight"].astype(np.float32)
+        self.gfc_ln_b = weights["global_fc.1.bias"].astype(np.float32)
 
-    # Initialize model
-    model = DQN(n_observations, n_actions).to(_device)
+        self.act0_w_t = np.ascontiguousarray(weights["action_scorer.0.weight"].astype(np.float32).T)
+        self.act0_b = weights["action_scorer.0.bias"].astype(np.float32)
+        self.act1_w = weights["action_scorer.1.weight"].astype(np.float32)
+        self.act1_b = weights["action_scorer.1.bias"].astype(np.float32)
+        self.act3_w_t = np.ascontiguousarray(weights["action_scorer.3.weight"].astype(np.float32).T)
+        self.act3_b = weights["action_scorer.3.bias"].astype(np.float32)
 
-    # Try to find checkpoint file in multiple locations
-    policy_number = 1600
-    possible_paths = [
-        pathlib.Path(__file__).parent / f"policy_{policy_number}.checkpoint",
-        pathlib.Path(__file__).parent.parent.parent / f"policy_{policy_number}.checkpoint",
+        self.conv_channels = int(self.conv3_b.shape[0])
+        self.hidden_dim = int(self.gfc_b.shape[0])
+        self.num_actions = len(DIRECTIONS)
+
+    @classmethod
+    def from_npz(cls, path: pathlib.Path | str) -> NumpyPolicy:
+        with np.load(path) as data:
+            weights = {k: data[k] for k in data.files}
+        return cls(weights)
+
+    def predict_logits(
+        self, grid: np.ndarray, scalars: np.ndarray, gather_idx: np.ndarray
+    ) -> np.ndarray:
+        h = np.maximum(0.0, _conv3x3_circular_h(grid, self.conv1_w, self.conv1_b))
+        h = np.maximum(0.0, _conv3x3_circular_h(h, self.conv2_w, self.conv2_b) + h)
+        h = np.maximum(0.0, _conv3x3_circular_h(h, self.conv3_w, self.conv3_b) + h)
+
+        h_flat = h.reshape(self.conv_channels, HEIGHT * WIDTH)
+        gathered = h_flat[:, gather_idx].T  # (5, C)
+        h_head = gathered[0]  # (C,)
+        h_nbrs = gathered[1:]  # (4, C)
+
+        proj_flat = np.maximum(0.0, self.proj_w @ h_flat + self.proj_b[:, None]).reshape(-1)
+        global_in = np.concatenate([proj_flat, gathered.reshape(-1), scalars])
+        global_ctx = np.maximum(
+            0.0,
+            _layer_norm(global_in @ self.gfc_w_t + self.gfc_b, self.gfc_ln_w, self.gfc_ln_b),
+        )
+
+        action_local = np.stack([scalars[5:9], scalars[9:13], scalars[13:17]], axis=-1)
+        ctx_exp = np.broadcast_to(global_ctx, (self.num_actions, self.hidden_dim))
+        head_exp = np.broadcast_to(h_head, (self.num_actions, self.conv_channels))
+        action_in = np.concatenate([ctx_exp, head_exp, h_nbrs, action_local], axis=-1)
+
+        act_h = np.maximum(
+            0.0,
+            _layer_norm(action_in @ self.act0_w_t + self.act0_b, self.act1_w, self.act1_b),
+        )
+        logits: np.ndarray = (act_h @ self.act3_w_t + self.act3_b).squeeze(-1)
+        return logits
+
+
+_policy: NumpyPolicy | None = None
+
+
+def _find_weights_path() -> pathlib.Path:
+    candidates = [
+        pathlib.Path(__file__).parent / _WEIGHTS_FILENAME,
+        pathlib.Path(__file__).parent.parent.parent / _WEIGHTS_FILENAME,
     ]
-
-    checkpoint_path = None
-    for path in possible_paths:
+    for path in candidates:
         if path.exists():
-            checkpoint_path = path
-            break
-
-    if checkpoint_path is None:
-        # If no checkpoint found, return untrained model
-        print("Warning: No checkpoint file found. Using untrained model.")
-        print(f"Looked for checkpoint in: {[str(p) for p in possible_paths]}")
-        _model = model
-        return _model
-
-    try:
-        # Load checkpoint
-        checkpoint = torch.load(checkpoint_path, map_location=_device)
-        model.load_state_dict(checkpoint)
-        model.eval()  # Set to evaluation mode
-        print(f"Loaded model from {checkpoint_path}")
-    except Exception as e:
-        print(f"Error loading checkpoint from {checkpoint_path}: {e}")
-        print("Using untrained model.")
-
-    _model = model
-    return _model
+            return path
+    raise FileNotFoundError(
+        f"Trained weights '{_WEIGHTS_FILENAME}' not found in {[str(p) for p in candidates]}"
+    )
 
 
-def snake_ml_agent_move(game: snake_game.SnakeGame) -> Optional[Direction]:
-    """
-    Determines the next move for the snake ML agent using the trained DQN model.
+def load_policy(weights_path: pathlib.Path | str | None = None) -> NumpyPolicy:
+    """Load the trained pure-NumPy Snake policy from an .npz weights archive."""
+    global _policy
 
-    Args:
-        game: The current SnakeGame instance
+    if weights_path is None and _policy is not None:
+        return _policy
 
-    Returns:
-        The best direction to move, or None if no valid move is found
-    """
-    model = _load_model()
+    resolved = pathlib.Path(weights_path) if weights_path is not None else _find_weights_path()
+    policy = NumpyPolicy.from_npz(resolved)
+    if weights_path is None:
+        _policy = policy
+    return policy
 
-    # Get current state
-    state = get_state(game)
-    state_tensor = torch.tensor(state, dtype=torch.float32, device=_device).unsqueeze(0)
 
-    # Get Q-values from model
-    with torch.no_grad():
-        q_values = model(state_tensor)
+def reset_loaded_policy() -> None:
+    """Clear the cached global policy instance."""
+    global _policy
+    _policy = None
 
-    # Get action indices sorted by Q-value (highest first)
-    action_scores = q_values[0].cpu().numpy()
-    sorted_actions = np.argsort(action_scores)[::-1]  # Descending order
-    print(f"Action scores: {action_scores}")
-    print(f"Sorted actions: {sorted_actions}")
 
-    # Try actions in order of Q-value, but only if they're safe
+def snake_ml_agent_move(game: snake_game.SnakeGame) -> Direction | None:
+    """Select the next safe direction for SnakeGame using the trained Masked PPO policy."""
     head = game.snake_head
+    if head is None:
+        return None
 
-    for action_idx in sorted_actions:
-        direction = DIRECTIONS[action_idx]
+    policy = load_policy()
+    grid, scalars, gather_idx = build_observation(game)
+    action_mask = get_action_mask(game)
+
+    logits = policy.predict_logits(grid, scalars, gather_idx)
+    masked_logits = np.where(action_mask, logits, -1e9)
+
+    for action_idx in np.argsort(masked_logits)[::-1]:
+        direction = DIRECTIONS[int(action_idx)]
         next_head = snake_game.get_next_head(head, direction)
-
-        # Check if this move is safe
         if game.is_safe(next_head):
             return direction
 
-    # No safe move found
     return None

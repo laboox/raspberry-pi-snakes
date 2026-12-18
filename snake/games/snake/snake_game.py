@@ -60,6 +60,10 @@ class SnakeGame(BaseGame):
 
     def _place_food(self) -> None:
         # Places food at a random position, ensuring it's not on the snake.
+        if len(self.snake) >= led_map.NUM_PIXELS:
+            self.food = None
+            self._game_over = True
+            return
         while True:
             x = random.randint(0, WIDTH - 1)
             y = random.randint(0, HEIGHT - 1)

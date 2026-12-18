@@ -27,6 +27,7 @@ classifiers = [
 requires-python = ">=3.10"
 dependencies = [
     "pygame>=2.0.0",
+    "numpy>=1.24.0",
     "adafruit-circuitpython-neopixel-spi>=1.0.0",
     "adafruit-circuitpython-pixelbuf>=2.0.0",
 ]
@@ -41,7 +42,8 @@ dev = [
     "pytest-cov>=4.0.0",
 ]
 ml = [
-    "tensorflow>=2.16.0",
+    "torch>=2.2.0",
+    "matplotlib>=3.8.0",
 ]
 
 [project.scripts]
@@ -54,6 +56,11 @@ Issues = "https://github.com/laboox/raspberry-pi-snakes/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["snake"]
+exclude = [
+    "snake/ml_agent/policy.checkpoint",
+    "snake/ml_agent/training.ipynb",
+    "snake/ml_agent/training_history.json",
+]
 
 [tool.black]
 line-length = 100

@@ -13,8 +13,7 @@ from snake.games.base_game import BaseGame
 from snake.games.blocks import blocks_game
 from snake.games.blocks.agent import blocks_agent_move
 from snake.games.snake import snake_game
-from snake.games.snake.agent import snake_agent_move_bfs
-from snake.games.text import text_game
+from snake.ml_agent.agent import snake_ml_agent_move
 from snake.renderer import Renderer
 from snake.types import Direction
 
@@ -127,9 +126,8 @@ def handle_joystick_opacity_change() -> float | None:
 
 
 GAMES: list[tuple[BaseGame, Callable[[Any], Direction | None]]] = [
-    (snake_game.SnakeGame(), snake_agent_move_bfs),
+    (snake_game.SnakeGame(), snake_ml_agent_move),
     (blocks_game.BlocksGame(), blocks_agent_move),
-    (text_game.TextGame("BADDIE DETECTED"), lambda _: None),
 ]
 
 

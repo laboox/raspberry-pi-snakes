@@ -24,6 +24,7 @@ rm -rf dist
 uv build --wheel
 
 echo "📤 Copying package to $HOSTNAME..."
+ssh "$HOSTNAME" "rm -f ~/snake-deploy/*.whl"
 scp dist/*.whl "$HOSTNAME":~/snake-deploy/
 
 echo "🔧 Reinstalling snake-game..."
